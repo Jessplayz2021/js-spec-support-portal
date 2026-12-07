@@ -1,0 +1,8 @@
+{
+  "name": "js-spec-support-portal",
+  "version": "0.1.0",
+  "private": true,
+  "description": "JS SPEC // SUPPORT portal - where JS Spec SERVICES customers will see their tickets. Demo only, made-up data.",
+  "type": "module",
+  "license": "MIT"
+}
