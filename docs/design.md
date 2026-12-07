@@ -29,7 +29,7 @@ The portal holds only what customers may see. SUPPORT stays in charge: the porta
 
 - **The PC never listens publicly.** SUPPORT makes outbound calls only, only to the one pinned portal address, and only when Jess presses Publish or Fetch. There is no public proxy to the PC or to any other JS Spec app.
 - **The portal never calls the PC**, and never calls anything else either: it makes no outbound network calls.
-- **The portal holds SUPPORT's public key only** (from B2a). Stealing everything in Cloudflare can't produce an update the portal would accept.
+- **The portal holds SUPPORT's public key only** (from B2a, section 12). Stealing everything in Cloudflare can't produce an update the portal would accept.
 
 ## 3. Where it runs
 
@@ -55,7 +55,7 @@ In this order, always (`lib/app.mjs`):
 
 1. **The address.** `https` and one of the allowed host names (`lib/config.mjs`) only. Anything else gets **421** and nothing is read: another `pages.dev` name, a preview deployment, a raw IP, a port, plain `http`. So the `pages.dev` address can't stay open behind the real one, and deleting the CNAME really does take the portal off the internet.
 2. **The kill switch** (section 5). Closed, or unreadable: **503** for everything. Nothing else is read or written.
-3. **The route allowlist.** Exact paths only; anything else is **404**. B0 serves `/` (a holding page) and `/app.css`, read-only: anything but GET and HEAD is **405**. Under `/api/` the 404 and 503 answers are JSON.
+3. **The route allowlist.** Exact paths only; anything else is **404**. B0 serves `/` (a holding page) and `/app.css`, read-only: anything but GET and HEAD is **405**. Under `/api/` the 404 and 503 answers are JSON. B2a adds SUPPORT's three endpoints (section 12): POST only, anything else a JSON **405**.
 4. **Security headers on every response** (`lib/headers.mjs`), errors included. `public/_headers` repeats them for anything Cloudflare might serve itself; a test keeps the two identical.
 5. **A failure anywhere** gives a plain 500 page that repeats nothing from the request.
 
@@ -116,6 +116,7 @@ To open it again: the same with `0`.
 | `audit` | ids and codes only | records the tenant id; never readable by customers |
 | `switches` | the kill switch | no (one row) |
 | `schema_migrations` | which migrations have run | no |
+| `support_nonces` | each signed request's nonce, 15 minutes (B2a, section 12) | records the tenant id; never readable by customers |
 
 **Every tenant table's key is `(tenant_id, id)`.** The same id in two tenants is two different rows, so an insert can never collide with, or reveal, another tenant's row. A timeline entry or a quote points at its ticket with a foreign key that includes `tenant_id`, so even raw SQL can't tie one tenant's timeline to another tenant's ticket. Tray items must survive a republish, so their links (to a person, a ticket, a quote) are checked by the helper when they are written, in the same tenant, instead of by foreign keys.
 
@@ -180,7 +181,7 @@ The server checks every read and write; hiding a button is not access control. C
 | T9 | Something goes wrong and the portal must close now | The D1 kill switch on every request, failing closed; the CNAME as backup | On, off, unreadable, hung, bad values, no caching | B0 |
 | T10 | Guessing invite links or sessions | 256-bit random tokens; stored as hashes; rate limits per account and per hashed IP in D1 | Token and rate-limit tests | B3/B5 |
 | T11 | Stolen login | Passkeys (phishing-resistant, nothing reusable to steal); revoke ends sessions at once | Revocation tests | B3 |
-| T12 | Fake updates pushed to customers | Ed25519 signature over the whole snapshot; sequence numbers (older refused); nonces and a 5-minute window; the portal holds only the public key | Bad signature, replay, old sequence, wrong tenant tests | B2a |
+| T12 | Fake updates pushed to customers | Ed25519 signature over the whole request, which names its route and the portal's address; sequence numbers (older or equal refused, by the database too); nonces (once only) and a 5-minute window; the whole publish in one transaction; the portal holds only the public key (section 12) | Bad signature, replay, old and equal sequence, expired, wrong route and address, unknown tenant and field, tenant against tenant, rollback and race tests (`tests/publish*.test.mjs`, `tests/tray.test.mjs`) | B2a |
 | T13 | Internal data leaking | It never reaches the portal: SUPPORT builds each customer's view through an allowlist; a canary in every internal field is searched for in every response, log and export | Canary sweep | B2b/B4 |
 | T14 | Customer text attacking Jess or the tools | Untrusted: cleaned, capped, shown as text, never followed or sent to an AI, rescanned before any IDM handoff; nothing imports without Jess accepting it | Intake tests | B5 |
 | T15 | Bad code going live | Public repo with `main` protected; Strict Dad on every PR; deploy only on Jess's merge (Cloudflare's Git integration, so no deploy token exists anywhere); previews off | Strict Dad; IDM's tripwire flags any direct push | B0/B0b |
@@ -230,3 +231,93 @@ No attachments in Phase B. Errors never repeat what was typed, and logs hold ids
 | B8 | Go-live pack: privacy sweep, scripted drills, review checklist | both |
 
 **Go-live gate** (all of these, then Jess's explicit yes): Phase A finished and used with real tickets for a few weeks; B0 to B8 merged and Strict Dad clean, plus a security review by a fresh reviewer against this threat model; the restore drill; the kill switch off and on in under 5 minutes from a phone; the privacy notice live; the first customer agreeing to try it, knowing email still works.
+
+## 12. Publish and the tray (B2a)
+
+SUPPORT reaches the portal through three endpoints, and only when Jess presses Publish or Fetch. The portal never calls SUPPORT. All three are `POST`, JSON and signed (`lib/support.mjs`):
+
+| Path | Kind | Does |
+|---|---|---|
+| `/api/support/publish` | `publish` | Replaces one customer's whole view with a snapshot, or makes a new customer |
+| `/api/support/tray` | `tray-fetch` | Hands SUPPORT the customer submissions it hasn't confirmed yet |
+| `/api/support/tray/ack` | `tray-ack` | SUPPORT confirms it has these tray items |
+
+### The signed request
+
+- **The body** is one JSON object in UTF-8, sent as `Content-Type: application/json`. Its fields, all required and nothing else:
+
+| Field | Value |
+|---|---|
+| `v` | `1` |
+| `kind` | the route's kind (table above): a message for one route is refused on another |
+| `portal` | the address it was signed for (`js-spec-support-portal-demo.pages.dev` or `support.jsspec.uk`): a demo message is refused at the live address and the other way round |
+| `at` | when SUPPORT signed it, `YYYY-MM-DDTHH:MM:SS.mmmZ` |
+| `nonce` | 128 random bits, 32 lower-case hex characters, never used before |
+| `tenant` | the customer's id; `null` only in a publish that makes a new customer |
+| `seq` | publish only: this snapshot's sequence number, a whole number from 1 |
+| `snapshot` | publish only: the customer's whole view (`lib/snapshot.mjs`) |
+| `items` | tray-ack only: 1 to 200 tray ids, each once |
+
+- **The signature** is Ed25519 over the body's exact bytes, in the header `x-support-signature` as base64url without padding (86 characters). Nothing in the request but the body is trusted; the tenant, the route and the address are all inside what is signed.
+- **The key.** The portal holds SUPPORT's **public** key only, in `lib/config.mjs` (`SUPPORT_PUBLIC_KEY`, the raw 32 bytes as base64url). It is code, so changing it is a pull request Jess merges, never a dashboard setting. B2a ships it as `null`: until B2b makes the key pair, every support endpoint answers 503 and changes nothing. The private half stays in SUPPORT, locked by Jess's passphrase (B2b).
+
+### What the portal checks, in order
+
+After the address and the kill switch (section 4), failing closed at the first doubt. Every answer is a fixed JSON code with the security headers; none repeats anything from the request.
+
+1. SUPPORT's public key is configured and valid, else **503** `not-ready`.
+2. No `Origin` header (a browser always sends one; SUPPORT never does), else **403** `not-allowed`. No CORS header is ever sent.
+3. `Content-Type: application/json` (optionally `; charset=utf-8`), else **415** `wrong-type`.
+4. The body is at most 512 KiB for a publish and 16 KiB for the tray routes, read with a cap whether or not a length is declared, else **413** `too-large`.
+5. The signature matches the body, else **401** `bad-signature`.
+   **Nothing is read from or written to the database before this point** (beyond the kill switch), so an unsigned request costs nothing and leaves no trace, not even an audit row.
+6. The database is at this code's schema version (`schemaReady()`), else **503** `not-ready`.
+7. The message is exactly right for its route and this portal (the field table above), else **400** `invalid`.
+8. `at` is within 5 minutes of the portal's clock, either way, else **401** `expired`.
+9. The route's own work, in one transaction: the tenant exists (else **404** `not-found`), the nonce is new (else **409** `replayed`), a publish's sequence is higher than the last (else **409** `old-sequence`), the snapshot fits the catalogue (else **400** `invalid`).
+
+From step 7 on, every refusal is audited (ids and codes only): only SUPPORT could have signed it, so it is worth knowing about. A database failure is **500** `failed`, and changes nothing.
+
+### Publish: the whole view, in one transaction
+
+A snapshot is one customer's whole view: the business (name, plan, response promise, this month's allowance) and every person, asset, ticket, timeline entry and quote, each with SUPPORT's own id for it. Exactly those keys at every level: an unknown key anywhere (a `tenant_id`, a priority, an internal note, a seventh table) refuses the whole snapshot, and so does any value the catalogue doesn't accept, an id of the wrong kind, an id, email or ticket reference used twice, or a timeline entry or quote pointing at a ticket that isn't in the same snapshot. At most 50 people, 200 assets, 500 tickets, 2,000 timeline entries and 200 quotes.
+
+The publish is **one D1 batch** (all of it or none of it), built by the query helper (`publishSnapshot()` in `lib/tenancy.mjs`):
+
+1. Record the nonce, tied to the tenant (`support_nonces`). A nonce seen before fails the batch (its primary key), and so does a tenant that doesn't exist (its foreign key).
+2. Set the tenant's details, sequence and `published_at`. The trigger `tenants_sequence_forward` fails the batch if the sequence isn't higher than the last one. The portal checks this first too, so an old sequence normally never reaches a write; the trigger is what makes two racing publishes safe.
+3. Remove the tenant's rows the snapshot leaves out (children first), then insert or update the rest in place. Each table is one statement with the rows as one bound JSON value (`json_each`), so a snapshot is at most 14 statements whatever its size, and an update keeps a row rather than deleting it (B3's passkeys will hang off people).
+4. The audit entry (`publish`, `ok`), then clear nonces older than 15 minutes.
+
+The tray is never part of a snapshot: customers fill it, and its items survive every publish.
+
+**A new customer** is a publish with `tenant: null` and `seq: 1`. The portal makes the tenant's id (as `createTenant()` does, B1) and returns it: `{ "ok": true, "tenant": "tn_...", "seq": 1 }`. SUPPORT stores it and uses it from then on.
+
+### The tray: fetch and confirm
+
+- **Fetch** hands over this tenant's items not yet confirmed, oldest first, at most 200, with `more: true` when there are others: `id`, `person_id`, `kind`, `ticket_id`, `quote_id`, `body`, `decision`, `submitted_at`. Nothing else: no other tenant, no `tenant_id`, no person's name or email, no audit. Its nonce, its audit entry and the read are one transaction, so a replayed fetch gets nothing.
+- **Confirm** (`tray-ack`) sets `imported_at` on each listed item (keeping the first time if it is already set) and nothing else. All or nothing: if any id isn't one of this tenant's tray items (another tenant's, or made up), **404** and nothing changes. Confirmed items are not handed out again, and stay in the portal until retention removes them (30 days after import, B7).
+- Tray text is untrusted (T14). SUPPORT treats it as text and imports nothing without Jess accepting it (B5).
+
+### Getting 0002 into D1
+
+Migration `0002_publish` adds `support_nonces`, the trigger and `tray.imported_at`. It reaches D1 the way 0001 did: Jess pastes it into the D1 console. Until then the support endpoints answer 503 `not-ready`; the pages are unaffected. Pasting it before or after the deploy are both safe.
+
+## 13. Decisions
+
+Decisions B2a needed that this note didn't settle. Each took the most conservative option and is **proposed, for Jess**: none is final until Jess says so, and changing one is a small pull request.
+
+| # | Decision | Proposed |
+|---|---|---|
+| B2a-1 | Wire format | The signature covers the body's exact bytes; the body names its route (`kind`) and the address it was signed for (`portal`), so one signed message can't be reused on another route or at the other address. **Proposed, for Jess.** |
+| B2a-2 | Where the public key lives | In code (`lib/config.mjs`), changed only by a merged pull request; never an environment variable or dashboard setting. One key, no list: rotating it is a pull request. `null` until B2b, so the endpoints answer 503. The same key may serve the demo and live projects, because every message is bound to one address. **Proposed, for Jess.** |
+| B2a-3 | Making a new customer | A publish with `tenant: null` and `seq: 1`; the portal makes the id (as B1's `createTenant()` already insisted) and returns it. If that answer is lost, a retry makes a second, empty customer that nobody can sign in to; it is removed by erase (B7). **Proposed, for Jess.** |
+| B2a-4 | Sequence numbers | Any number higher than the last is accepted (gaps are fine); equal or lower is refused, by the portal and again by the database. **Proposed, for Jess.** |
+| B2a-5 | What a publish replaces | The five snapshot tables exactly (rows left out are removed; rows kept are updated in place, never deleted and re-added). The tray is never touched. **Proposed, for Jess.** |
+| B2a-6 | Size limits | Publish body 512 KiB; tray bodies 16 KiB; per snapshot at most 50 people, 200 assets, 500 tickets, 2,000 timeline entries, 200 quotes. Each table is one statement, so a publish is at most 14 statements in one batch. **Proposed, for Jess.** |
+| B2a-7 | Nonces and time | Every signed request carries a nonce, kept 15 minutes; its time must be within 5 minutes either way (for clock drift). **Proposed, for Jess.** |
+| B2a-8 | Origin | Any `Origin` header on a support endpoint is refused (403): only SUPPORT, never a browser, may call them. No CORS. **Proposed, for Jess.** |
+| B2a-9 | The tray | Fetch returns only items not yet confirmed (200 at a time); confirming marks them (`imported_at`) rather than deleting them, matching "tray text 30 days after import" (section 9); deletion is retention's job (B7). Confirming is all or nothing. **Proposed, for Jess.** |
+| B2a-10 | What is audited | Signed requests only: every success and every refusal from step 7 on. Unsigned or badly signed requests write nothing at all, so nobody on the internet can fill the database (T19). **Proposed, for Jess.** |
+| B2a-11 | Later migrations | Pasted by hand in the D1 console, as 0001 (B1's recommendation); no endpoint runs `migrate()`. The support endpoints refuse (503) until the database matches the code. **Proposed, for Jess.** |
+| B2a-12 | Swapping two people's emails | A snapshot that swaps two people's emails in one go is refused (the database checks each email as it is written); SUPPORT publishes it in two steps. Rare enough not to need more. **Proposed, for Jess.** |
