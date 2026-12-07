@@ -117,11 +117,13 @@ To open it again: the same with `0`.
 | `switches` | the kill switch | no (one row) |
 | `schema_migrations` | which migrations have run | no |
 
-**Every tenant table's key is `(tenant_id, id)`.** The same id in two tenants is two different rows, so an insert can never collide with, or reveal, another tenant's row. Child rows point at their parent with a foreign key that includes `tenant_id`, so even raw SQL can't tie one tenant's timeline to another tenant's ticket.
+**Every tenant table's key is `(tenant_id, id)`.** The same id in two tenants is two different rows, so an insert can never collide with, or reveal, another tenant's row. A timeline entry or a quote points at its ticket with a foreign key that includes `tenant_id`, so even raw SQL can't tie one tenant's timeline to another tenant's ticket. Tray items must survive a republish, so their links (to a person, a ticket, a quote) are checked by the helper when they are written, in the same tenant, instead of by foreign keys.
 
 **Every query goes through one helper** (`lib/tenancy.mjs`, B1). `scoped(db, tenantId)` refuses to exist without a well-formed tenant id. The helper builds every statement itself from a fixed list of tables and columns, always adds `tenant_id = ?` bound to that tenant, never accepts raw SQL, and refuses `tenant_id` anywhere in what the caller passes. Another tenant's id behaves exactly like an id that doesn't exist. A test fails if any other module prepares SQL.
 
-**Migrations** (`migrations/*.sql`, the same text in `lib/migrations.mjs`) are numbered, forward-only and applied in one transaction each. A database newer than the code is refused, never "fixed".
+**Migrations** (`migrations/*.sql`, the same text in `lib/migrations.mjs`) are numbered, forward-only and applied in one transaction each. Each ends by recording itself in `schema_migrations`, so pasting a file into the D1 console by hand and running `migrate()` give the same database. A database newer than the code is refused, never "fixed".
+
+**The audit** (`lib/audit.mjs`) takes a time, an actor (support, person or system), an action, a result, a tenant id, a person id, a target table, a target id and a reason code, each from a fixed list or an id pattern. Anything else is refused and nothing is written. A trigger makes the table append-only (retention deletes old rows in B7).
 
 ## 7. Accounts and roles (B3 onwards)
 
