@@ -22,4 +22,13 @@ test('the portal itself has no way out and no HTML sinks (lib/ and functions/)',
   for (const file of files) assert.doesNotMatch(fs.readFileSync(file, 'utf8'), banned, rel(file));
 });
 
+test('only the query helper, the kill switch, the audit writer and the migrator touch the database', () => {
+  const allowed = ['lib/audit.mjs', 'lib/killswitch.mjs', 'lib/migrations.mjs', 'lib/tenancy.mjs'];
+  const touching = repoFiles()
+    .filter((f) => /^(lib|functions)\//.test(rel(f)))
+    .filter((f) => /\.(prepare|batch|exec)\s*\(|\.dump\s*\(/.test(fs.readFileSync(f, 'utf8')))
+    .map(rel);
+  assert.deepEqual(touching.sort(), allowed);
+});
+
 assertNoNetwork();
