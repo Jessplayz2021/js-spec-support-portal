@@ -19,7 +19,7 @@ export const PUBLISH = '/api/support/publish';
 export const TRAY = '/api/support/tray';
 export const ACK = '/api/support/tray/ack';
 export const ROUTES = Object.freeze([PUBLISH, TRAY, ACK]);
-export const ALL_TABLES = ['tenants', 'people', 'assets', 'tickets', 'ticket_events', 'quotes', 'tray', 'audit', 'support_nonces', 'switches', 'schema_migrations'];
+export const ALL_TABLES = ['tenants', 'people', 'assets', 'tickets', 'ticket_events', 'quotes', 'tray', 'audit', 'support_nonces', 'support_refusals', 'switches', 'schema_migrations'];
 
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
 
@@ -47,7 +47,9 @@ export async function sign(bytes, privateKey = KEYS.privateKey) {
 export function message(kind, fields = {}) {
   return { v: 1, kind, portal: HOST, at: NOW_ISO, nonce: freshNonce(), ...fields };
 }
-export const publishMsg = (tenant, seq, snapshot, extra = {}) => message('publish', { tenant, seq, snapshot, ...extra });
+export const publishMsg = (tenant, seq, snapshot, extra = {}) => message('publish', { tenant, create: false, seq, snapshot, ...extra });
+/** A publish that makes a new tenant, with the id SUPPORT chose for it (a fresh one if not given). */
+export const createMsg = (tenant, snapshot, extra = {}) => message('publish', { tenant: tenant ?? newId('tenants'), create: true, seq: 1, snapshot, ...extra });
 export const fetchMsg = (tenant, extra = {}) => message('tray-fetch', { tenant, ...extra });
 export const ackMsg = (tenant, items, extra = {}) => message('tray-ack', { tenant, items, ...extra });
 

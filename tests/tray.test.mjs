@@ -52,12 +52,36 @@ test('confirmed items are not handed out again, and stay in the portal (retentio
   assertSecure(r.res, 'ack');
   assert.equal((await t.A.q.get('tray', ids[0])).imported_at, NOW_ISO);
   assert.deepEqual((await send(TRAY, fetchMsg(t.A.id), { db: t.db })).json.items, [], 'not handed out again');
-  // Confirming again (SUPPORT retrying) is fine and keeps the first time.
+  // Confirming again (SUPPORT retrying) is fine, keeps the first time, and says it changed nothing.
   const later = '2026-12-07T10:03:00.000Z';
-  assert.equal((await send(ACK, ackMsg(t.A.id, ids, { at: later }), { db: t.db, now: Date.parse(later) })).status, 200);
+  const again = await send(ACK, ackMsg(t.A.id, ids, { at: later }), { db: t.db, now: Date.parse(later) });
+  assert.deepEqual([again.status, again.json], [200, { ok: true, tenant: t.A.id, confirmed: 0 }], 'confirmed counts the items this request changed');
   assert.equal((await t.A.q.get('tray', ids[0])).imported_at, NOW_ISO);
   assert.equal((await t.B.q.get('tray', t.B.ids.tray)).imported_at, null, 'B\'s item untouched');
   assert.deepEqual(auditRows(t.db).at(-1), { actor: 'support', action: 'update', result: 'ok', tenant_id: t.A.id, person_id: null, target: 'tray', target_id: null, reason: null });
+  // One already confirmed and one new: one changed.
+  const fresh = await t.A.q.insert('tray', { person_id: t.A.ids.people, kind: 'reply', ticket_id: t.A.ids.tickets, body: 'Bakery: thanks', submitted_at: T0 });
+  const mixed = await send(ACK, ackMsg(t.A.id, [ids[0], fresh.id]), { db: t.db });
+  assert.deepEqual(mixed.json, { ok: true, tenant: t.A.id, confirmed: 1 });
+  assert.equal((await t.A.q.get('tray', ids[0])).imported_at, NOW_ISO);
+  assert.equal((await t.A.q.get('tray', fresh.id)).imported_at, NOW_ISO);
+});
+
+test('the all-or-nothing check runs inside the transaction: an item removed meanwhile stops the whole confirmation', async () => {
+  const t = await openTwoTenants();
+  const mine = await t.A.q.insert('tray', { person_id: t.A.ids.people, kind: 'ticket', body: 'Bakery: the oven page is down', submitted_at: T0 });
+  const original = t.db.batch.bind(t.db);
+  // Just before the transaction runs, one of the listed items goes (as retention or an erase might).
+  t.db.batch = async (statements) => {
+    t.db.sqlite.prepare('DELETE FROM tray WHERE tenant_id = ? AND id = ?').run(t.A.id, t.A.ids.tray);
+    return original(statements);
+  };
+  const before = everything(t.db);
+  const r = await send(ACK, ackMsg(t.A.id, [mine.id, t.A.ids.tray]), { db: t.db });
+  t.db.batch = original;
+  assert.deepEqual([r.status, r.json], [404, { error: 'not-found' }]);
+  assert.equal((await t.A.q.get('tray', mine.id)).imported_at, null, 'not even the item that is still there');
+  assert.deepEqual(everything(t.db).support_nonces, before.support_nonces, 'and the nonce is not used up');
 });
 
 test('one tenant cannot confirm the other\'s items: all or nothing, exactly like a made-up id', async () => {

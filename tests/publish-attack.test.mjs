@@ -7,7 +7,7 @@ import { assertNoNetwork } from './nonet.mjs';
 import { LIVE_HOST } from './helpers.mjs';
 import { rowsOf } from './seed.mjs';
 import {
-  PUBLISH, TRAY, send, sign, encode, publishMsg, fetchMsg, freshNonce, openTwoTenants, snapshotFor,
+  PUBLISH, TRAY, send, sign, encode, publishMsg, createMsg, fetchMsg, freshNonce, openTwoTenants, snapshotFor,
   everything, viewOf, expectedView,
 } from './support-helpers.mjs';
 import { newId } from '../lib/ids.mjs';
@@ -86,10 +86,13 @@ test('a failure half-way through making a new tenant leaves no tenant', async ()
   const t = await openTwoTenants();
   const before = everything(t.db);
   t.db.failWith((sql) => { if (/^INSERT INTO ticket_events/.test(sql)) throw new Error('D1_ERROR: simulated failure'); });
-  const r = await send(PUBLISH, publishMsg(null, 1, snapshotFor('Garage', 'garage.example')), { db: t.db });
+  const msg = createMsg(null, snapshotFor('Garage', 'garage.example'));
+  const r = await send(PUBLISH, msg, { db: t.db });
   t.db.failWith(null);
   assert.equal(r.status, 500);
   assert.deepEqual(everything(t.db), before);
+  // So SUPPORT can simply send it again: the id was never taken.
+  assert.deepEqual((await send(PUBLISH, msg, { db: t.db })).json, { ok: true, tenant: msg.tenant, seq: 1 });
 });
 
 /** Holds each transaction until `expected` of them have reached the database (or half a second
@@ -152,11 +155,29 @@ test('two requests with the same nonce at once: exactly one wins', async () => {
 test('racing to make a new tenant with one nonce makes exactly one', async () => {
   const t = await openTwoTenants();
   const tenantsBefore = t.db.sqlite.prepare('SELECT COUNT(*) AS n FROM tenants').get().n;
-  const msg = publishMsg(null, 1, snapshotFor('Garage', 'garage.example'), { nonce: freshNonce() });
+  const msg = createMsg(null, snapshotFor('Garage', 'garage.example'), { nonce: freshNonce() });
   const results = await Promise.all([send(PUBLISH, msg, { db: t.db }), send(PUBLISH, msg, { db: t.db })]);
   assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
   assert.equal(t.db.sqlite.prepare('SELECT COUNT(*) AS n FROM tenants').get().n, tenantsBefore + 1);
-  assert.ok(newId('tenants') !== results.find((r) => r.status === 200).json.tenant);
+  assert.equal(results.find((r) => r.status === 200).json.tenant, msg.tenant);
+});
+
+test('racing to make the same tenant with two nonces makes it once, and the loser is told it exists', async () => {
+  const t = await openTwoTenants();
+  const tenantsBefore = t.db.sqlite.prepare('SELECT COUNT(*) AS n FROM tenants').get().n;
+  const id = newId('tenants');
+  const one = snapshotFor('Garage', 'garage.example');
+  const two = snapshotFor('Garage', 'garage.example');
+  two.tenant.name = 'Demo Garage (the other attempt)';
+  const batches = raceAtTheDatabase(t.db, 2);
+  const results = await Promise.all([one, two].map((snap) => send(PUBLISH, createMsg(id, snap), { db: t.db })));
+  assert.equal(batches.n, 2, 'both got past the read: it was the database that decided');
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+  assert.deepEqual(results.find((r) => r.status === 409).json, { error: 'exists' });
+  assert.equal(t.db.sqlite.prepare('SELECT COUNT(*) AS n FROM tenants').get().n, tenantsBefore + 1);
+  const winner = results.findIndex((r) => r.status === 200);
+  assert.deepEqual(viewOf(t.db, id), expectedView([one, two][winner]), 'the winner\'s snapshot, whole');
+  assert.equal(t.db.sqlite.prepare('SELECT name FROM tenants WHERE id = ?').get(id).name, [one, two][winner].tenant.name);
 });
 
 assertNoNetwork();

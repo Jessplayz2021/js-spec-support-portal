@@ -5,15 +5,25 @@
 
 -- Every signed request's nonce, kept 15 minutes (the 5-minute window either side, with room to
 -- spare). Each publish, fetch or acknowledgement inserts its nonce in the same transaction as its
--- change, so a nonce seen before fails the whole request. tenant_id must name a tenant that
--- exists, so a request for one that doesn't changes nothing either. Not customer data: never
--- readable by customers, and the tenant-scoped helper has no way to read it.
+-- change, so a nonce seen before fails the whole request. The insert gives seen_at a value only
+-- if the tenant exists (lib/tenancy.mjs), so a request for one that doesn't changes nothing
+-- either. Not customer data: never readable by customers, and the tenant-scoped helper has no
+-- way to read it.
 CREATE TABLE support_nonces (
   nonce TEXT PRIMARY KEY CHECK (length(nonce) = 32),
   tenant_id TEXT REFERENCES tenants (id) ON DELETE SET NULL,
   seen_at TEXT NOT NULL
 );
 CREATE INDEX support_nonces_by_time ON support_nonces (seen_at);
+
+-- Signed requests already refused and audited, by the SHA-256 of the body (hex), so a captured
+-- message sent again and again is audited once, not every time. Cleared with the nonces. Not
+-- customer data, and never readable by customers.
+CREATE TABLE support_refusals (
+  fingerprint TEXT PRIMARY KEY CHECK (length(fingerprint) = 64),
+  seen_at TEXT NOT NULL
+);
+CREATE INDEX support_refusals_by_time ON support_refusals (seen_at);
 
 -- A tenant's snapshot sequence only goes forward. An equal or older one aborts the publish it is
 -- part of, all of it, even when two publishes race each other.

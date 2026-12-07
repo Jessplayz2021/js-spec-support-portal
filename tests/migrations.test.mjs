@@ -25,7 +25,7 @@ test('each migration matches its file in migrations/, numbered 1, 2, 3 with no g
   });
 });
 
-const ALL_TABLES = ['assets', 'audit', 'people', 'quotes', 'schema_migrations', 'support_nonces', 'switches', 'tenants', 'ticket_events', 'tickets', 'tray'];
+const ALL_TABLES = ['assets', 'audit', 'people', 'quotes', 'schema_migrations', 'support_nonces', 'support_refusals', 'switches', 'tenants', 'ticket_events', 'tickets', 'tray'];
 const LATEST = MIGRATIONS.length;
 const ALL_VERSIONS = MIGRATIONS.map((m) => m.version);
 const schemaOf = (db) => db.sqlite.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all().map((r) => ({ ...r }));

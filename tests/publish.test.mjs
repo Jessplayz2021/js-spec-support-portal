@@ -11,18 +11,29 @@ import { FakeD1, withSwitch } from './fake-d1.mjs';
 import { T0 } from './seed.mjs';
 import {
   KEYS, OTHER_KEYS, NOW, NOW_ISO, MINUTE, PUBLISH, TRAY, ACK, ROUTES, send, sign, encode, publishMsg,
-  fetchMsg, ackMsg, freshNonce, openTwoTenants, snapshotFor, everything, auditRows, viewOf, expectedView,
+  createMsg, fetchMsg, ackMsg, freshNonce, openTwoTenants, snapshotFor, everything, auditRows, viewOf, expectedView,
 } from './support-helpers.mjs';
 import { handle, API_ROUTE_PATHS } from '../lib/app.mjs';
 import { SUPPORT_PUBLIC_KEY, SIGNED_WINDOW_MS } from '../lib/config.mjs';
 import { SWITCH_SQL } from '../lib/killswitch.mjs';
 import { MIGRATIONS } from '../lib/migrations.mjs';
-import { createTenant, publishSnapshot, scoped, SupportRefused } from '../lib/tenancy.mjs';
+import { createTenant, publishSnapshot, scoped, SupportRefused, QueryRefused } from '../lib/tenancy.mjs';
+import { TABLES, fits } from '../lib/tables.mjs';
 import { SNAPSHOT_LIMITS } from '../lib/snapshot.mjs';
 import { PUBLISH_MAX_BYTES, TRAY_MAX_BYTES } from '../lib/support.mjs';
 import { newId } from '../lib/ids.mjs';
 
 const onlyTheSwitchWasRead = (db, what) => assert.deepEqual(db.log.map((l) => l.sql), [SWITCH_SQL], `${what}: nothing read but the kill switch`);
+
+/** The same base64url text with the last character's lowest spare bit flipped: a lenient decoder
+ *  reads it as the very same bytes, so only a canonical-only decoder tells the two apart. */
+const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+function spareBitChanged(text) {
+  const changed = text.slice(0, -1) + B64URL[B64URL.indexOf(text.at(-1)) ^ 1];
+  assert.notEqual(changed, text);
+  assert.deepEqual(Buffer.from(changed, 'base64url'), Buffer.from(text, 'base64url'), 'the same bytes to a lenient decoder');
+  return changed;
+}
 
 test('the support endpoints are exactly three, alongside the two pages', () => {
   assert.deepEqual([...API_ROUTE_PATHS], [PUBLISH, TRAY, ACK]);
@@ -81,33 +92,76 @@ test('rows a publish keeps are updated in place, never removed and added again',
   assert.equal((await send(PUBLISH, publishMsg(A.id, 2, snap), { db })).status, 200);
   assert.equal(rowid(), first, 'the same row (B3 hangs passkeys off it)');
   assert.equal((await A.q.get('people', snap.people[0].id)).name, 'Bakery Owner (new name)');
-  // Swapping two people's emails in one snapshot is refused whole (decision B2a-12).
-  const before = everything(db);
+  // Swapping two people's emails in one snapshot works, and still in place (decision B2a-12).
   const swapped = structuredClone(snap);
   [swapped.people[0].email, swapped.people[1].email] = [snap.people[1].email, snap.people[0].email];
   const r = await send(PUBLISH, publishMsg(A.id, 3, swapped), { db });
-  assert.deepEqual([r.status, r.json], [400, { error: 'invalid' }]);
-  const after = everything(db);
-  for (const t of ['tenants', 'people', 'support_nonces']) assert.deepEqual(after[t], before[t], t);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(viewOf(db, A.id), expectedView(swapped));
+  assert.equal(rowid(), first, 'still the same row');
 });
 
-test('a publish with no tenant makes a new one (sequence 1 only), and the portal makes its id', async () => {
+test('a create makes the tenant with the id SUPPORT chose (sequence 1 only)', async () => {
   const { db } = await openTwoTenants();
   const snap = snapshotFor('Garage', 'garage.example');
-  const r = await send(PUBLISH, publishMsg(null, 1, snap), { db });
+  const msg = createMsg(null, snap);
+  const r = await send(PUBLISH, msg, { db });
   assert.equal(r.status, 200, r.text);
-  assert.match(r.json.tenant, /^tn_[0-9a-f]{32}$/);
-  const q = scoped(db, r.json.tenant);
+  assert.deepEqual(r.json, { ok: true, tenant: msg.tenant, seq: 1 });
+  const q = scoped(db, msg.tenant);
   assert.equal((await q.tenant()).snapshot_seq, 1);
   assert.equal((await q.tenant()).name, 'Demo Garage');
-  assert.deepEqual(viewOf(db, r.json.tenant), expectedView(snap));
-  assert.equal((await send(PUBLISH, publishMsg(r.json.tenant, 2, snap), { db })).status, 200, 'then it publishes like any other');
+  assert.deepEqual(viewOf(db, msg.tenant), expectedView(snap));
+  assert.equal((await send(PUBLISH, publishMsg(msg.tenant, 2, snap), { db })).status, 200, 'then it publishes like any other');
   const before = everything(db);
-  for (const seq of [2, 5]) {
-    const bad = await send(PUBLISH, publishMsg(null, seq, snap), { db });
-    assert.deepEqual([bad.status, bad.json], [400, { error: 'invalid' }], `new tenant with seq ${seq}`);
+  const cases = {
+    'create with seq 2': createMsg(null, snap, { seq: 2 }),
+    'create with seq 5': createMsg(null, snap, { seq: 5 }),
+    'no tenant at all (the old way)': publishMsg(null, 1, snap),
+    'no tenant, create': createMsg(null, snap, { tenant: null }),
+    'create as a string': createMsg(null, snap, { create: 'true' }),
+    'create as 1': createMsg(null, snap, { create: 1 }),
+    'create left out': (() => { const m = createMsg(null, snap); delete m.create; return m; })(),
+    'a person id to create': createMsg(newId('people'), snap),
+    'a tenant id in capitals': createMsg(newId('tenants').toUpperCase(), snap),
+  };
+  for (const [what, m] of Object.entries(cases)) {
+    const bad = await send(PUBLISH, m, { db });
+    assert.deepEqual([bad.status, bad.json], [400, { error: 'invalid' }], what);
   }
   assert.deepEqual(everything(db).tenants, before.tenants, 'no tenant made');
+});
+
+test('a create for an id that exists is 409 exists, however it is retried, and never overwrites', async () => {
+  const { db, B } = await openTwoTenants();
+  const snap = snapshotFor('Garage', 'garage.example');
+  const msg = createMsg(null, snap);
+  assert.equal((await send(PUBLISH, msg, { db })).status, 200);
+  const mine = viewOf(db, msg.tenant);
+  const tenantsBefore = everything(db).tenants;
+  // The answer was lost; SUPPORT sends it again with a fresh nonce (and a fresh signature).
+  for (const retry of [createMsg(msg.tenant, snap), createMsg(msg.tenant, snapshotFor('Garage', 'garage.example'))]) {
+    db.log.length = 0;
+    const r = await send(PUBLISH, retry, { db });
+    assert.deepEqual([r.status, r.json], [409, { error: 'exists' }]);
+    assert.ok(!db.log.some((l) => /^INSERT INTO tenants|^UPDATE tenants|^DELETE FROM (people|tickets)|^INSERT INTO (people|tickets)/.test(l.sql)), 'no write even tried');
+  }
+  assert.deepEqual(everything(db).tenants, tenantsBefore, 'no second tenant, and the first unchanged');
+  assert.deepEqual(viewOf(db, msg.tenant), mine);
+  assert.deepEqual(auditRows(db).at(-1), { actor: 'support', action: 'publish', result: 'refused', tenant_id: msg.tenant, person_id: null, target: 'tenants', target_id: msg.tenant, reason: 'exists' });
+  // Another customer's id, by mistake: refused the same, and theirs is byte for byte the same.
+  const theirs = everything(db);
+  const r = await send(PUBLISH, createMsg(B.id, snapshotFor('Bakery', 'bakery.example')), { db });
+  assert.deepEqual([r.status, r.json], [409, { error: 'exists' }]);
+  const after = everything(db);
+  for (const t of ['tenants', 'people', 'assets', 'tickets', 'ticket_events', 'quotes', 'tray', 'support_nonces']) assert.deepEqual(after[t], theirs[t], t);
+  // And the database refuses it by itself, should the read ever miss it (a race).
+  await assert.rejects(
+    publishSnapshot(db, { tenantId: B.id, create: true, seq: 1, nonce: freshNonce(), at: NOW_ISO, snapshot: snapshotFor('Bakery', 'bakery.example') }),
+    (err) => err instanceof SupportRefused && err.reason === 'exists' && err.status === 409,
+  );
+  const last = everything(db);
+  for (const t of ['tenants', 'people', 'assets', 'tickets', 'ticket_events', 'quotes', 'tray', 'support_nonces']) assert.deepEqual(last[t], theirs[t], t);
 });
 
 test('the support endpoints are POST only: anything else is a JSON 405 that reads nothing', async () => {
@@ -135,7 +189,7 @@ test('as shipped there is no key, so every support endpoint is 503 not-ready and
   const { db, A } = await openTwoTenants();
   const before = everything(db);
   const msgs = { [PUBLISH]: publishMsg(A.id, 1, snapshotFor('Bakery', 'bakery.example')), [TRAY]: fetchMsg(A.id), [ACK]: ackMsg(A.id, [A.ids.tray]) };
-  const badKeys = [null, '', 'abc', KEYS.publicKey + 'A', KEYS.publicKey.slice(1), `${KEYS.publicKey.slice(0, 42)}=`, `+${KEYS.publicKey.slice(1)}`, 42, { k: KEYS.publicKey }];
+  const badKeys = [null, '', 'abc', KEYS.publicKey + 'A', KEYS.publicKey.slice(1), `${KEYS.publicKey.slice(0, 42)}=`, `+${KEYS.publicKey.slice(1)}`, 42, { k: KEYS.publicKey }, spareBitChanged(KEYS.publicKey)];
   for (const path of ROUTES) {
     for (const supportKey of badKeys) {
       db.log.length = 0;
@@ -171,6 +225,7 @@ test('a missing or bad signature is 401 before the database is touched, and leav
     'standard base64': { signature: good.replace(/-/g, '+').replace(/_/g, '/').replace(/^./, '+') },
     'one short': { signature: good.slice(1) },
     'one long': { signature: `${good}A` },
+    'the last character\'s spare bits changed (the same bytes, spelt another way)': { signature: spareBitChanged(good) },
     'all zero': { signature: 'A'.repeat(86) },
     'signed by another key': { signature: await sign(bytes, OTHER_KEYS.privateKey) },
     'right key, another message': { signature: await sign(altered) },
@@ -290,6 +345,12 @@ test('a signed message must be exactly right for its route and this portal, else
     'time without milliseconds': { ...good, at: '2026-12-07T10:00:00Z' },
     'time as a number': { ...good, at: NOW },
     'time that is not a date': { ...good, at: '2026-13-45T10:00:00.000Z' },
+    'time on 31 February': { ...good, at: '2026-02-31T10:00:00.000Z' },
+    'time at 24:00 (the next midnight, spelt another way)': { ...good, at: '2026-12-06T24:00:00.000Z' },
+    'time in month 99': { ...good, at: '2026-99-99T10:00:00.000Z' },
+    'no tenant on a publish that is not a create': { ...good, tenant: null },
+    'create missing': without('create'),
+    'create as null': { ...good, create: null },
     'nonce in capitals': { ...good, nonce: freshNonce().toUpperCase() },
     'nonce too short': { ...good, nonce: 'ab'.repeat(15) },
     'nonce as a number': { ...good, nonce: 12345 },
@@ -357,6 +418,19 @@ test('an unknown or misplaced field anywhere in the snapshot refuses the whole p
     'a quote for the other tenant\'s ticket': edit((s) => { s.quotes[0].ticket_id = B.ids.ticket2; }),
     'a row that is a list': edit((s) => { s.people[0] = ['x']; }),
     'a float price': edit((s) => { s.quotes[0].price_pence = 10.5; }),
+    'a lone surrogate in a title': edit((s) => { s.tickets[0].title = 'Bakery \ud800 page'; }),
+    'a lone low surrogate in a timeline entry': edit((s) => { s.ticket_events[0].text = 'Bakery: done \udc00'; }),
+    'a lone surrogate in an email': edit((s) => { s.people[0].email = 'owner\ud83d@bakery.example'; }),
+    'a lone surrogate in the tenant name': edit((s) => { s.tenant.name = 'Example Bakery \udfff'; }),
+    'created on 31 February': edit((s) => { s.people[0].created_at = '2026-02-31T09:00:00.000Z'; }),
+    'updated at 24:00': edit((s) => { s.tickets[0].updated_at = '2026-12-01T24:00:00.000Z'; }),
+    'updated at 24:00 without milliseconds': edit((s) => { s.tickets[0].updated_at = '2026-12-01T24:00:00Z'; }),
+    'a timeline entry at minute 60': edit((s) => { s.ticket_events[0].at = '2026-12-01T09:60:00.000Z'; }),
+    'renewing on 2026-99-99': edit((s) => { s.assets[0].renews_on = '2026-99-99'; }),
+    'renewing on 30 February': edit((s) => { s.assets[0].renews_on = '2027-02-30'; }),
+    'valid until 29 February in a year without one': edit((s) => { s.quotes[0].valid_until = '2027-02-29'; }),
+    'an allowance for month 13': edit((s) => { s.tenant.allowance_month = '2026-13'; }),
+    'an allowance for month 00': edit((s) => { s.tenant.allowance_month = '2026-00'; }),
     'one person too many': edit((s) => { for (let i = 0; i <= SNAPSHOT_LIMITS.people; i += 1) s.people.push({ id: newId('people'), name: `P${i}`, email: `p${i}@bakery.example`, role: 'staff', created_at: T0 }); }),
   };
   const before = everything(db);
@@ -367,6 +441,20 @@ test('an unknown or misplaced field anywhere in the snapshot refuses the whole p
   const after = everything(db);
   for (const t of ['tenants', 'people', 'assets', 'tickets', 'ticket_events', 'quotes', 'tray', 'support_nonces']) assert.deepEqual(after[t], before[t], `${t} unchanged`);
   assert.ok(auditRows(db).slice(before.audit.length).every((r) => r.reason === 'invalid' && r.tenant_id === A.id && r.result === 'refused'));
+});
+
+test('text must be well-formed and dates real, for a publish and for the query helper alike', async () => {
+  const { tickets, people, assets } = TABLES;
+  assert.equal(fits(tickets.title, 'Bakery \ud800 page'), false, 'a lone high surrogate');
+  assert.equal(fits(tickets.title, 'Bakery \udc00 page'), false, 'a lone low surrogate');
+  assert.equal(fits(tickets.title, 'Bakery cakes \ud83c\udf70'), true, 'a whole pair (an emoji) is fine');
+  for (const ok of ['2028-02-29T00:00:00.000Z', '2026-12-31T23:59:59.999Z', '2026-12-07T10:00:00Z', '0001-01-01T00:00:00.000Z']) assert.equal(fits(people.created_at, ok), true, ok);
+  for (const bad of ['2027-02-29T00:00:00.000Z', '2026-04-31T10:00:00.000Z', '2026-12-07T24:00:00.000Z', '2026-12-07T23:59:60.000Z', '2026-00-10T10:00:00.000Z']) assert.equal(fits(people.created_at, bad), false, bad);
+  for (const ok of ['2028-02-29', '2026-12-31']) assert.equal(fits(assets.renews_on, ok), true, ok);
+  for (const bad of ['2027-02-29', '2026-06-31', '2026-99-99', '2026-12-00']) assert.equal(fits(assets.renews_on, bad), false, bad);
+  const { A } = await openTwoTenants();
+  await assert.rejects(A.q.update('tickets', A.ids.tickets, { title: 'Bakery \ud800' }), QueryRefused);
+  await assert.rejects(A.q.update('tickets', A.ids.tickets, { updated_at: '2026-02-31T09:00:00.000Z' }), QueryRefused);
 });
 
 test('out of time is 401 expired: more than 5 minutes either way', async () => {
@@ -410,7 +498,8 @@ test('an older or equal sequence is 409, refused before any write is even tried'
     db.log.length = 0;
     const r = await send(PUBLISH, publishMsg(A.id, seq, snapshotFor('Bakery', 'bakery.example')), { db });
     assert.deepEqual([r.status, r.json], [409, { error: 'old-sequence' }], `seq ${seq}`);
-    assert.ok(!db.log.some((l) => /support_nonces|^UPDATE tenants|^DELETE|^INSERT INTO (people|tickets)/.test(l.sql)), `seq ${seq}: no write attempted`);
+    // (The read before it looks at support_nonces, so that a replay says replayed; it writes nothing.)
+    assert.ok(!db.log.some((l) => /^INSERT INTO support_nonces|^UPDATE|^DELETE|^INSERT INTO (tenants|people|tickets)/.test(l.sql)), `seq ${seq}: no write attempted`);
   }
   const after = everything(db);
   for (const t of ['tenants', 'people', 'assets', 'tickets', 'ticket_events', 'quotes', 'support_nonces']) assert.deepEqual(after[t], before[t], t);
@@ -441,7 +530,7 @@ test('a nonce works once: reused on any route, with any sequence, it is 409 repl
   const before = everything(db);
   const again = [
     [PUBLISH, publishMsg(A.id, 2, snapshotFor('Bakery', 'bakery.example'), { nonce })],
-    [PUBLISH, publishMsg(null, 1, snapshotFor('Garage', 'garage.example'), { nonce })],
+    [PUBLISH, createMsg(null, snapshotFor('Garage', 'garage.example'), { nonce })],
     [TRAY, fetchMsg(A.id, { nonce })],
     [ACK, ackMsg(A.id, [A.ids.tray], { nonce })],
   ];
@@ -454,19 +543,50 @@ test('a nonce works once: reused on any route, with any sequence, it is 409 repl
   assert.equal((await A.q.tenant()).snapshot_seq, 1);
 });
 
-test('the very same request sent twice is refused the second time', async () => {
+test('the very same request sent twice is refused the second time, as replayed', async () => {
   const { db, A } = await openTwoTenants();
   const msg = publishMsg(A.id, 1, snapshotFor('Bakery', 'bakery.example'));
   assert.equal((await send(PUBLISH, msg, { db })).status, 200);
   const second = await send(PUBLISH, msg, { db });
-  assert.equal(second.status, 409);
-  assert.ok(['old-sequence', 'replayed'].includes(second.json.error));
-  const create = publishMsg(null, 1, snapshotFor('Garage', 'garage.example'));
+  assert.deepEqual([second.status, second.json], [409, { error: 'replayed' }], 'replayed, not old-sequence: the nonce is checked first');
+  assert.deepEqual(auditRows(db).at(-1).reason, 'replayed');
+  // Even once the customer is gone, a replay is still a replay.
+  db.sqlite.prepare('DELETE FROM tenants WHERE id = ?').run(A.id);
+  assert.deepEqual((await send(PUBLISH, msg, { db })).json, { error: 'replayed' });
+  const create = createMsg(null, snapshotFor('Garage', 'garage.example'));
   const made = await send(PUBLISH, create, { db });
   assert.equal(made.status, 200);
   const tenants = db.sqlite.prepare('SELECT COUNT(*) AS n FROM tenants').get().n;
   assert.deepEqual((await send(PUBLISH, create, { db })).json, { error: 'replayed' }, 'a creation replayed makes no second tenant');
   assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM tenants').get().n, tenants);
+});
+
+test('a captured message sent again and again is audited once, not every time', async () => {
+  const { db, A } = await openTwoTenants();
+  const msg = publishMsg(A.id, 1, snapshotFor('Bakery', 'bakery.example'));
+  assert.equal((await send(PUBLISH, msg, { db })).status, 200);
+  const n0 = auditRows(db).length;
+  for (let i = 0; i < 5; i += 1) assert.equal((await send(PUBLISH, msg, { db })).json.error, 'replayed');
+  for (let i = 0; i < 5; i += 1) assert.equal((await send(PUBLISH, msg, { db, now: NOW + 60 * MINUTE })).json.error, 'expired');
+  const added = auditRows(db).slice(n0);
+  assert.equal(added.length, 1, '10 replays, 1 audit row');
+  assert.deepEqual([added[0].result, added[0].reason], ['refused', 'replayed']);
+  // The same for a malformed signed message, on every route.
+  for (const [path, bad] of [[PUBLISH, { ...publishMsg(A.id, 2, msg.snapshot), extra: 1 }], [TRAY, { ...fetchMsg(A.id), extra: 1 }], [ACK, ackMsg(A.id, [A.ids.tray, A.ids.tray])]]) {
+    const n1 = auditRows(db).length;
+    for (let i = 0; i < 10; i += 1) assert.equal((await send(path, bad, { db })).status, 400);
+    assert.equal(auditRows(db).length - n1, 1, `${path}: once`);
+  }
+  // A different refused message is still audited, and so is the first replay after the clear-out.
+  const n2 = auditRows(db).length;
+  assert.equal((await send(PUBLISH, publishMsg(A.id, 1, msg.snapshot), { db })).json.error, 'old-sequence');
+  assert.equal(auditRows(db).length - n2, 1);
+  const later = NOW + 16 * MINUTE;
+  assert.equal((await send(TRAY, fetchMsg(A.id, { at: new Date(later).toISOString() }), { db, now: later })).status, 200, 'a good request clears old fingerprints');
+  const n3 = auditRows(db).length;
+  assert.equal((await send(PUBLISH, msg, { db, now: later })).json.error, 'expired');
+  assert.equal((await send(PUBLISH, msg, { db, now: later })).json.error, 'expired');
+  assert.equal(auditRows(db).length - n3, 1, 'once per 15 minutes at most');
 });
 
 test('old nonces are cleared after 15 minutes, and never sooner', async () => {
