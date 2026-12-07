@@ -1,0 +1,12 @@
+/*
+  content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'; upgrade-insecure-requests
+  strict-transport-security: max-age=31536000
+  x-frame-options: DENY
+  x-content-type-options: nosniff
+  referrer-policy: no-referrer
+  permissions-policy: accelerometer=(), browsing-topics=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
+  cross-origin-opener-policy: same-origin
+  cross-origin-resource-policy: same-origin
+  origin-agent-cluster: ?1
+  cache-control: no-store
+  x-robots-tag: noindex, nofollow

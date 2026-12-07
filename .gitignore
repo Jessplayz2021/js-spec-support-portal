@@ -1,0 +1,15 @@
+# This repo is PUBLIC. Nothing private ever belongs in it: no real customer data, no secrets,
+# no Cloudflare tokens or IDs. These rules are a second line of defence.
+# Local notes, drafts and commit messages end in .local.* and never leave this PC.
+*.local.*
+*.local
+# Wrangler's local state and secrets file, if anyone ever runs it here.
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+node_modules/
+*.log
+*.tmp
+.DS_Store
