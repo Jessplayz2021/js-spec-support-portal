@@ -25,29 +25,32 @@ test('each migration matches its file in migrations/, numbered 1, 2, 3 with no g
   });
 });
 
-const ALL_TABLES = ['assets', 'audit', 'people', 'quotes', 'schema_migrations', 'switches', 'tenants', 'ticket_events', 'tickets', 'tray'];
+const ALL_TABLES = ['assets', 'audit', 'people', 'quotes', 'schema_migrations', 'support_nonces', 'support_refusals', 'switches', 'tenants', 'ticket_events', 'tickets', 'tray'];
+const LATEST = MIGRATIONS.length;
+const ALL_VERSIONS = MIGRATIONS.map((m) => m.version);
 const schemaOf = (db) => db.sqlite.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all().map((r) => ({ ...r }));
 const recorded = (db) => db.sqlite.prepare('SELECT version, name, applied_at FROM schema_migrations ORDER BY version').all().map((r) => ({ ...r }));
 
 test('a fresh database gets every table, and migrating again changes nothing', async () => {
   const db = new FakeD1();
-  assert.deepEqual(await migrate(db), { from: 0, to: 1, applied: [1] });
+  assert.deepEqual(await migrate(db), { from: 0, to: LATEST, applied: ALL_VERSIONS });
   assert.deepEqual(tableNames(db), ALL_TABLES);
-  assert.deepEqual(await migrate(db), { from: 1, to: 1, applied: [] });
+  assert.deepEqual(await migrate(db), { from: LATEST, to: LATEST, applied: [] });
   const rows = recorded(db);
-  assert.deepEqual(rows.map(({ version, name }) => ({ version, name })), [{ version: 1, name: '0001_init' }]);
-  assert.match(rows[0].applied_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.deepEqual(rows.map(({ version, name }) => ({ version, name })), [{ version: 1, name: '0001_init' }, { version: 2, name: '0002_publish' }]);
+  for (const row of rows) assert.match(row.applied_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 });
 
 test('every migration ends by recording itself, so pasting it by hand equals migrate()', async () => {
   for (const m of MIGRATIONS) assert.equal(splitSql(m.sql).at(-1), recordLine(m), m.name);
   const byHand = new FakeD1();
-  // As pasted into the console: the file's text (line endings as git checked it out don't matter).
-  byHand.sqlite.exec(fs.readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
+  // As pasted into the console, one file after another (line endings as git checked them out
+  // don't matter).
+  for (const m of MIGRATIONS) byHand.sqlite.exec(fs.readFileSync(new URL(`../migrations/${m.name}.sql`, import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
   const byApp = await migrated();
   assert.deepEqual(schemaOf(byHand), schemaOf(byApp));
-  assert.deepEqual(recorded(byHand).map((r) => r.version), [1]);
-  assert.deepEqual(await migrate(byHand), { from: 1, to: 1, applied: [] }, 'nothing left to do after a hand paste');
+  assert.deepEqual(recorded(byHand).map((r) => r.version), ALL_VERSIONS);
+  assert.deepEqual(await migrate(byHand), { from: LATEST, to: LATEST, applied: [] }, 'nothing left to do after a hand paste');
 });
 
 test('a database newer than the code is refused, never touched', async () => {
@@ -68,7 +71,7 @@ test('a migration that fails half-way leaves nothing behind (one transaction)', 
   assert.deepEqual(tableNames(db), ['schema_migrations'], 'no half-made schema');
   assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get().n, 0);
   db.failWith(null);
-  assert.deepEqual((await migrate(db)).applied, [1], 'and it can simply run again');
+  assert.deepEqual((await migrate(db)).applied, ALL_VERSIONS, 'and it can simply run again');
 });
 
 test('splitSql keeps a trigger whole and drops comments', () => {
