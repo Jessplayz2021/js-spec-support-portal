@@ -4,5 +4,11 @@
   "private": true,
   "description": "JS SPEC // SUPPORT portal - where JS Spec SERVICES customers will see their tickets. Demo only, made-up data.",
   "type": "module",
+  "engines": {
+    "node": "^22.20.0 || >=24.7.0"
+  },
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\""
+  },
   "license": "MIT"
 }
