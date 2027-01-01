@@ -16,6 +16,18 @@ This is **version 0.3**: the design note and threat model, and the skeleton ever
 
 JS SPEC // SUPPORT portal is part of **JS Spec**, a family of small apps by [Jessplayz2021](https://github.com/Jessplayz2021).
 
+## Try the fictional customer preview
+
+The demo project’s open home page shows Example Bakery Ltd on 18 June 2026. **Nothing is live.** Select All, Open or Resolved, then expand a request for its UK timeline. The wedding cake gallery includes a sample quote you can read. Plan & services shows the Care time left, first reply window and a domain renewal. Help explains what to email. Tab moves between controls, arrow keys change the filter and Space opens a request. Browsers without CSS `:has()` show all requests.
+
+For an offline copy, run this from the repository root with a supported Node version in a fresh checkout. Open `preview.local.html` beside `preview.local.css`. The command uses the app’s demo responses and fake database with network calls disabled. Both files stay out of Git.
+
+```sh
+node --input-type=module -e "import {writeFileSync} from 'node:fs'; import {call} from './tests/helpers.mjs'; const page = await call('/'); const css = await call('/app.css'); writeFileSync('preview.local.css', css.body); writeFileSync('preview.local.html', page.body.replace('/app.css', 'preview.local.css'));"
+```
+
+Only the exact demo address with DEMO enabled and the kill switch open gets the preview. The real address still shows the holding page when open. The sample uses `checkSnapshot()` on fixed fictional records. It never reads customer tables or accepts submissions. No accounts, live tickets, quotes for approval or publishing access are enabled. Those still need the later increments and release review.
+
 ## What it will never do
 
 - **Never reach Jess's PC.** The portal makes no outbound calls at all. SUPPORT pushes and pulls; the portal only answers.
@@ -35,6 +47,7 @@ Cloudflare Pages with one Pages Function and a D1 database, on the free tier. Pl
 | `lib/killswitch.mjs` | Reads the kill switch from D1 on every request; fails closed |
 | `lib/headers.mjs` | The security headers, on every response |
 | `lib/pages.mjs`, `lib/assets.mjs` | The pages (built from escaped text) and the stylesheet |
+| `lib/demo.mjs`, `lib/demo-style.mjs` | Fictional dashboard for design review on the demo address |
 | `lib/config.mjs` | The allowed addresses, the DEMO flag, the D1 binding name |
 | `lib/tenancy.mjs` | The tenant-scoped query helper: every query about customer data |
 | `lib/tables.mjs`, `lib/ids.mjs` | The catalogue of tables and columns the helper may use; random ids |
@@ -128,7 +141,7 @@ Agents never get Cloudflare access and no deploy token exists anywhere: Cloudfla
 3. **D1:** create a database named `js-spec-support-portal-demo`.
 4. **Pages project `js-spec-support-portal-demo`:** connect it to the repo with Cloudflare's Git integration. Production branch `main`; framework preset none; **no build command**; build output directory **`public`**; root directory the repo root. Turn **preview deployments off**. Under Settings, Bindings, add the D1 database as **`DB`**. Use today's compatibility date.
 5. **Check it:** `https://js-spec-support-portal-demo.pages.dev/` should show the DEMO banner and "The portal is closed for now" (there is no `switches` table yet). That is correct.
-6. **Create the demo's tables (once B1 is merged):** in the D1 console of the demo database, paste the whole of `migrations/0001_init.sql` and run it. The portal still shows the closed page (the switch starts closed). To open the demo: `UPDATE switches SET portal_off = 0;`. There's nothing to see behind it yet but the holding page.
+6. **Create the demo's tables (once B1 is merged):** in the D1 console of the demo database, paste the whole of `migrations/0001_init.sql` and run it. The portal still shows the closed page (the switch starts closed). To open the demo: `UPDATE switches SET portal_off = 0;`. The demo address then shows the fictional customer preview.
    **Then, once B2a is merged:** paste the whole of `migrations/0002_publish.sql` the same way. Until you do, SUPPORT's endpoints answer "not ready"; the pages are unaffected. (They stay off anyway until B2b puts SUPPORT's public key in `lib/config.mjs`.)
 7. **The real address (can wait until go-live):** a second Pages project with its own D1 for `support.jsspec.uk`; add the custom domain in Cloudflare first, then at your DNS provider a `CNAME`, host `support`, value `<that project>.pages.dev`, TTL 300. Until its database says otherwise, it shows the closed page. If you ever retire it, delete the CNAME **before** the project.
 
